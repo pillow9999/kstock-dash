@@ -2,12 +2,9 @@ name: Update Kindle Dashboard
 
 on:
   schedule:
-    # 08:30 SGT (00:30 UTC)
-    - cron: "30 0 * * 1-5"
-    # 09:00–23:45 SGT (01:00–15:45 UTC)
-    - cron: "*/15 1-15 * * 1-5"
-    # 00:00–00:30 SGT (16:00–16:30 UTC)
-    - cron: "0,15,30 16 * * 1-5"
+    - cron: "34 0 * * 1-5"
+    - cron: "4,19,34,49 1-15 * * 1-5"
+    - cron: "4,19,34 16 * * 1-5"
   workflow_dispatch:
 
 permissions:
