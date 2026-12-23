@@ -3,6 +3,7 @@ from datetime import datetime, timezone, timedelta
 import yfinance as yf
 from PIL import Image, ImageDraw, ImageFont
 
+sgt = timezone(timedelta(hours=8))
 WIDTH, HEIGHT = 1072, 1448
 MODE = "intraday_5m"  # "intraday_5m" (latest session 5m) or "daily_90d" (~3mo trend)
 
@@ -13,7 +14,7 @@ HOLDINGS = [
     ("NVDA", "NVDA", "US", "USD"),
     ("ASML", "ASML", "US", "USD"),
     ("NFLX", "NFLX", "US", "USD"),
-    ("VWRA", "VWRA.L", "LSE", "GBP"),
+    ("VWRA", "VWRA.L", "LSE", "USD"),
     ("TSMC", "2330.TW", "TWSE", "TWD"),
     ("OCBC", "O39.SI", "SGX", "SGD"),
     ("UOB", "U11.SI", "SGX", "SGD"),
@@ -58,7 +59,12 @@ def fetch_series(symbol, mode):
     close = df["Close"]
     if hasattr(close, "columns"):
         close = close.iloc[:, 0]
-    close = close.dropna().sort_index()
+    close = close.sort_index()
+    if intraday and close.index.tz is None:
+        raise ValueError("missing timezone")
+    if len(close) and not math.isfinite(float(close.iloc[-1])):
+        raise ValueError("invalid latest close")
+    close = close.dropna()
     if close.empty:
         raise ValueError("no closing prices")
     last = close.index[-1]
@@ -82,6 +88,7 @@ def build_quote(label, symbol, market, currency):
     except Exception as exc:
         print(f"::warning::No data for {symbol} ({type(exc).__name__})")
         return row
+    print(f"{symbol} bar={stamp} retrieved={datetime.now(sgt).isoformat(timespec='seconds')}")
     last = series[-1]
     row.update(series=series, stamp=stamp,
                px_str=f"{last:.2f}" if last < 100 else f"{last:.1f}")
@@ -190,56 +197,61 @@ def draw_row(draw, y, row_h, q, fonts):
     draw.line([(48, y + row_h - 2), (WIDTH - 48, y + row_h - 2)], fill=205, width=1)
 
 
-img = Image.new("L", (WIDTH, HEIGHT), 255)
-draw = ImageDraw.Draw(img)
+def main():
+    # Fetch & sort holdings by biggest mover (absolute % change)
+    holdings_quotes = [build_quote(lbl, sym, mkt, ccy) for lbl, sym, mkt, ccy in HOLDINGS]
+    holdings_quotes.sort(key=lambda item: item["abs_pct"], reverse=True)
 
-f_title = load_font(44, bold=True)
-f_meta = load_font(22, bold=False)
-f_sec = load_font(20, bold=True)
-f_sym = load_font(26, bold=True)
-f_ccy = load_font(19, bold=True)
-f_mkt = load_font(18, bold=False)
-f_px = load_font(26, bold=True)
-f_chg = load_font(20, bold=True)
-f_foot = load_font(20, bold=False)
+    watch_quotes = [build_quote(*item) for item in WATCHLIST]
 
-# Masthead
-draw.text((48, 34), "PORTFOLIO", font=f_title, fill=0)
-sgt = timezone(timedelta(hours=8))
-stamp = datetime.now(sgt).strftime("Generated %d %b %Y  %H:%M SGT")
-s_bbox = draw.textbbox((0, 0), stamp, font=f_meta)
-draw.text((WIDTH - 48 - (s_bbox[2] - s_bbox[0]), 54), stamp, font=f_meta, fill=80)
-draw.line([(48, 96), (WIDTH - 48, 96)], fill=0, width=4)
+    img = Image.new("L", (WIDTH, HEIGHT), 255)
+    draw = ImageDraw.Draw(img)
 
-# Fetch & sort holdings by biggest mover (absolute % change)
-holdings_quotes = [build_quote(lbl, sym, mkt, ccy) for lbl, sym, mkt, ccy in HOLDINGS]
-holdings_quotes.sort(key=lambda item: item["abs_pct"], reverse=True)
+    f_title = load_font(44, bold=True)
+    f_meta = load_font(22, bold=False)
+    f_sec = load_font(20, bold=True)
+    f_sym = load_font(26, bold=True)
+    f_ccy = load_font(19, bold=True)
+    f_mkt = load_font(18, bold=False)
+    f_px = load_font(26, bold=True)
+    f_chg = load_font(20, bold=True)
+    f_foot = load_font(20, bold=False)
 
-y = draw_section_bar(draw, 110, "HOLDINGS  (9 · BY MOVER)", f_sec)
-row_h = 104
-for q in holdings_quotes:
-    draw_row(draw, y, row_h, q, (f_sym, f_ccy, f_mkt, f_px, f_chg))
-    y += row_h
+    # Masthead
+    draw.text((48, 34), "PORTFOLIO", font=f_title, fill=0)
+    stamp = datetime.now(sgt).strftime("Generated %d %b %Y  %H:%M SGT")
+    s_bbox = draw.textbbox((0, 0), stamp, font=f_meta)
+    draw.text((WIDTH - 48 - (s_bbox[2] - s_bbox[0]), 54), stamp, font=f_meta, fill=80)
+    draw.line([(48, 96), (WIDTH - 48, 96)], fill=0, width=4)
 
-# Watchlist
-y += 10
-y = draw_section_bar(draw, y, "WATCHLIST  (1)", f_sec)
-quotes = holdings_quotes.copy()
-for lbl, sym, mkt, ccy in WATCHLIST:
-    q = build_quote(lbl, sym, mkt, ccy)
-    quotes.append(q)
-    draw_row(draw, y, row_h, q, (f_sym, f_ccy, f_mkt, f_px, f_chg))
-    y += row_h
+    y = draw_section_bar(draw, 110, "HOLDINGS  (9 · BY MOVER)", f_sec)
+    row_h = 104
+    for q in holdings_quotes:
+        draw_row(draw, y, row_h, q, (f_sym, f_ccy, f_mkt, f_px, f_chg))
+        y += row_h
 
-# Footer
-mode_lbl = "5M SESSION" if MODE == "intraday_5m" else "90D DAILY"
-foot_y = HEIGHT - 118
-draw.line([(48, foot_y), (WIDTH - 48, foot_y)], fill=0, width=2)
-missing = sum(not q["series"] for q in quotes)
-status = "NO QUOTES AVAILABLE" if missing == len(quotes) else f"{missing} unavailable"
-draw.text((48, foot_y + 18), f"{mode_lbl}   ·   {status}", font=f_sec, fill=0)
-caption = "Latest bar shown per row. Change from first 5m close." if MODE == "intraday_5m" else "Daily data. Change from prior close."
-draw.text((48, foot_y + 51), caption, font=f_foot, fill=65)
+    # Watchlist
+    y += 10
+    y = draw_section_bar(draw, y, "WATCHLIST  (1)", f_sec)
+    quotes = holdings_quotes.copy()
+    for q in watch_quotes:
+        quotes.append(q)
+        draw_row(draw, y, row_h, q, (f_sym, f_ccy, f_mkt, f_px, f_chg))
+        y += row_h
 
-img.save("dashboard.png", optimize=True)
-print("Saved dashboard.png")
+    # Footer
+    mode_lbl = "5M SESSION" if MODE == "intraday_5m" else "90D DAILY"
+    foot_y = HEIGHT - 118
+    draw.line([(48, foot_y), (WIDTH - 48, foot_y)], fill=0, width=2)
+    missing = sum(not q["series"] for q in quotes)
+    status = "NO QUOTES AVAILABLE" if missing == len(quotes) else f"{missing} unavailable"
+    draw.text((48, foot_y + 18), f"{mode_lbl}   ·   {status}", font=f_sec, fill=0)
+    caption = "5m bar times in SGT. Data may be delayed. Change from first 5m close." if MODE == "intraday_5m" else "Daily data. Change from prior close."
+    draw.text((48, foot_y + 51), caption, font=f_foot, fill=65)
+
+    img.save("dashboard.png", optimize=True)
+    print("Saved dashboard.png")
+
+
+if __name__ == "__main__":
+    main()
