@@ -1,3 +1,4 @@
+import math
 from datetime import datetime, timezone, timedelta
 import yfinance as yf
 from PIL import Image, ImageDraw, ImageFont
@@ -21,20 +22,6 @@ HOLDINGS = [
 WATCHLIST = [
     ("DBS", "D05.SI", "SGX", "SGD"),
 ]
-
-FALLBACK = {
-    "CRM": [155.0, 154.8, 154.9, 154.5, 154.6],
-    "TSLA": [386.6, 389.0, 388.5, 391.2, 392.4],
-    "NVDA": [135.1, 135.0, 134.8, 135.0, 134.9],
-    "ASML": [1336.6, 1340.0, 1338.5, 1347.0, 1350.0],
-    "NFLX": [64.0, 63.7, 63.5, 63.4, 63.22],
-    "VWRA.L": [181.4, 181.2, 181.0, 181.1, 180.9],
-    "2330.TW": [2120.0, 2105.0, 2090.0, 2080.0, 2070.0],
-    "O39.SI": [24.78, 24.72, 24.68, 24.65, 24.60],
-    "U11.SI": [33.95, 33.92, 33.90, 33.88, 33.85],
-    "D05.SI": [60.88, 60.75, 60.68, 60.60, 60.52],
-}
-
 
 def load_font(size, bold=False):
     candidates = (
@@ -61,60 +48,50 @@ def load_font(size, bold=False):
     return ImageFont.load_default()
 
 
-def fetch_series(symbol: str, mode: str):
+def fetch_series(symbol, mode):
+    intraday = mode == "intraday_5m"
+    df = yf.download(symbol, period="5d" if intraday else "3mo",
+                     interval="5m" if intraday else "1d", progress=False,
+                     auto_adjust=True, timeout=10)
+    if df is None or df.empty:
+        raise ValueError("empty response")
+    close = df["Close"]
+    if hasattr(close, "columns"):
+        close = close.iloc[:, 0]
+    close = close.dropna().sort_index()
+    if close.empty:
+        raise ValueError("no closing prices")
+    last = close.index[-1]
+    if intraday:
+        close = close[close.index.date == last.date()]
+    series = [float(v) for v in close.tolist()]
+    if not series or not all(math.isfinite(v) and v > 0 for v in series):
+        raise ValueError("invalid prices")
+    if intraday and last.tzinfo is not None:
+        stamp = last.astimezone(sgt).strftime("%d %b %H:%M SGT")
+    else:
+        stamp = last.strftime("%d %b %H:%M" if intraday else "%d %b %Y")
+    return series, stamp
+
+
+def build_quote(label, symbol, market, currency):
+    row = dict(label=label, symbol=symbol, market=market, currency=currency,
+               abs_pct=-1, series=[], stamp="", px_str="N/A")
     try:
-        if mode == "daily_90d":
-            df = yf.download(symbol, period="3mo", interval="1d", progress=False, auto_adjust=True)
-        else:
-            df = yf.download(symbol, period="5d", interval="5m", progress=False, auto_adjust=True)
-
-        if df is None or df.empty:
-            s = FALLBACK[symbol]
-            return s, s[0]
-
-        close = df["Close"].dropna()
-        if hasattr(close, "columns"):
-            close = close.iloc[:, 0]
-
-        if mode == "intraday_5m":
-            last_day = close.index[-1].date()
-            day_close = close[close.index.date == last_day]
-            if len(day_close) >= 2:
-                close = day_close
-
-        series = [float(x) for x in close.tolist()]
-        if len(series) < 2:
-            s = FALLBACK[symbol]
-            return s, s[0]
-
-        ref = series[0] if mode == "intraday_5m" else series[-2]
-        return series, ref
-    except Exception:
-        s = FALLBACK[symbol]
-        return s, s[0]
-
-
-def build_quote(label: str, symbol: str, market: str, currency: str):
-    series, ref_val = fetch_series(symbol, MODE)
-    last_val = series[-1]
-    base_val = ref_val if ref_val else series[0]
-    pct = ((last_val - base_val) / base_val * 100.0) if base_val else 0.0
-    direction = "up" if pct > 0.05 else ("down" if pct < -0.05 else "flat")
-    px_str = f"{last_val:.2f}" if last_val < 100 else f"{last_val:.1f}"
-    chg_str = f"{pct:+.1f}%"
-    return {
-        "label": label,
-        "symbol": symbol,
-        "market": market,
-        "currency": currency,
-        "series": series,
-        "ref_val": ref_val,
-        "pct": pct,
-        "abs_pct": abs(pct),
-        "direction": direction,
-        "px_str": px_str,
-        "chg_str": chg_str,
-    }
+        series, stamp = fetch_series(symbol, MODE)
+    except Exception as exc:
+        print(f"::warning::No data for {symbol} ({type(exc).__name__})")
+        return row
+    last = series[-1]
+    row.update(series=series, stamp=stamp,
+               px_str=f"{last:.2f}" if last < 100 else f"{last:.1f}")
+    if len(series) < 2:
+        return row
+    ref = series[0] if MODE == "intraday_5m" else series[-2]
+    pct = (last - ref) / ref * 100
+    row.update(ref_val=ref, pct=pct, abs_pct=abs(pct), chg_str=f"{pct:+.1f}%",
+               direction="up" if pct > 0.05 else ("down" if pct < -0.05 else "flat"))
+    return row
 
 
 def draw_arrow(draw, cx, cy, direction="flat", size=7, fill=0):
@@ -177,13 +154,19 @@ def draw_row(draw, y, row_h, q, fonts):
 
     ccy_text = f"· {q['currency']}"
     draw.text((label_x + lbl_w + 10, label_y + 5), ccy_text, font=f_ccy, fill=80)
-    draw.text((label_x, y + 45), q["market"], font=f_mkt, fill=95)
+    draw.text((label_x, y + 45), q["market"] + ("   " + q["stamp"] if q["stamp"] else ""), font=f_mkt, fill=95)
 
     # Center-left: right-aligned price, then arrow right next to % change
     right_edge = 545
     px_bbox = draw.textbbox((0, 0), q["px_str"], font=f_px)
     px_w = px_bbox[2] - px_bbox[0]
     draw.text((right_edge - px_w, y + 12), q["px_str"], font=f_px, fill=0)
+
+    if len(q["series"]) < 2:
+        message = "Only one data point" if q["series"] else "Quote unavailable"
+        draw.text((585, y + 27), message, font=f_chg, fill=65)
+        draw.line([(48, y + row_h - 2), (WIDTH - 48, y + row_h - 2)], fill=205, width=1)
+        return
 
     chg_bbox = draw.textbbox((0, 0), q["chg_str"], font=f_chg)
     chg_w = chg_bbox[2] - chg_bbox[0]
@@ -223,7 +206,7 @@ f_foot = load_font(20, bold=False)
 # Masthead
 draw.text((48, 34), "PORTFOLIO", font=f_title, fill=0)
 sgt = timezone(timedelta(hours=8))
-stamp = datetime.now(sgt).strftime("%d %b %Y  %H:%M SGT")
+stamp = datetime.now(sgt).strftime("Generated %d %b %Y  %H:%M SGT")
 s_bbox = draw.textbbox((0, 0), stamp, font=f_meta)
 draw.text((WIDTH - 48 - (s_bbox[2] - s_bbox[0]), 54), stamp, font=f_meta, fill=80)
 draw.line([(48, 96), (WIDTH - 48, 96)], fill=0, width=4)
@@ -241,8 +224,10 @@ for q in holdings_quotes:
 # Watchlist
 y += 10
 y = draw_section_bar(draw, y, "WATCHLIST  (1)", f_sec)
+quotes = holdings_quotes.copy()
 for lbl, sym, mkt, ccy in WATCHLIST:
     q = build_quote(lbl, sym, mkt, ccy)
+    quotes.append(q)
     draw_row(draw, y, row_h, q, (f_sym, f_ccy, f_mkt, f_px, f_chg))
     y += row_h
 
@@ -250,7 +235,11 @@ for lbl, sym, mkt, ccy in WATCHLIST:
 mode_lbl = "5M SESSION" if MODE == "intraday_5m" else "90D DAILY"
 foot_y = HEIGHT - 118
 draw.line([(48, foot_y), (WIDTH - 48, foot_y)], fill=0, width=2)
-draw.text((48, foot_y + 20), f"PW3 1072x1448  ·  {mode_lbl}  ·  linkss", font=f_foot, fill=85)
+missing = sum(not q["series"] for q in quotes)
+status = "NO QUOTES AVAILABLE" if missing == len(quotes) else f"{missing} unavailable"
+draw.text((48, foot_y + 18), f"{mode_lbl}   ·   {status}", font=f_sec, fill=0)
+caption = "Latest bar shown per row. Change from first 5m close." if MODE == "intraday_5m" else "Daily data. Change from prior close."
+draw.text((48, foot_y + 51), caption, font=f_foot, fill=65)
 
 img.save("dashboard.png", optimize=True)
 print("Saved dashboard.png")
