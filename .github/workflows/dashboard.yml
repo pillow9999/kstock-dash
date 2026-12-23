@@ -2,10 +2,14 @@ name: Update Kindle Dashboard
 
 on:
   schedule:
-    - cron: "34 0 * * 1-5"
-    - cron: "4,19,34,49 1-15 * * 1-5"
-    - cron: "4,19,34 16 * * 1-5"
+    - cron: "34-59/5 0 * * 1-5"
+    - cron: "4-59/5 1-15 * * 1-5"
+    - cron: "4-34/5 16 * * 1-5"
   workflow_dispatch:
+
+concurrency:
+  group: kindle-dashboard
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -13,14 +17,19 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: "pip"
+
       - run: pip install -r requirements.txt
+
       - run: python scripts/make_dash.py
+
       - run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
