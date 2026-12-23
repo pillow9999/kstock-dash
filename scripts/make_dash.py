@@ -1,6 +1,10 @@
 from datetime import datetime
 import yfinance as yf
 from PIL import Image, ImageDraw, ImageFont
+from datetime import datetime, timezone, timedelta
+
+sgt = timezone(timedelta(hours=8))
+stamp = datetime.now(sgt).strftime("%d %b %Y  %H:%M SGT")
 
 WIDTH, HEIGHT = 1072, 1448
 MODE = "intraday_5m"  # "intraday_5m" (latest session 5m) or "daily_90d" (~3mo trend)
