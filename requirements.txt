@@ -1,2 +1,4 @@
 yfinance
 pillow
+exchange-calendars>=4.13.4,<5
+holidays>=0.111,<1
