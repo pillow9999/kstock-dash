@@ -1,4 +1,5 @@
 import math
+from calendar import monthrange
 import exchange_calendars as exchanges
 import holidays
 from datetime import datetime, timezone, timedelta
@@ -70,18 +71,13 @@ def fetch_series(symbol, mode):
     if close.empty:
         raise ValueError("no closing prices")
     last = close.index[-1]
-    prior = []
+    recent = {}
     if intraday:
-        # One bar from the latest local session displaces one older bar.
-        # Keep chart history separate from the price, range and return.
-        dates = close.index.date
-        earlier = close[dates < last.date()]
-        close = close[dates == last.date()]
-        if not earlier.empty:
-            previous = earlier[earlier.index.date == earlier.index[-1].date()]
-            tail = previous.iloc[len(close):].tolist()
-            if all(math.isfinite(v) and v > 0 for v in tail):
-                prior = tail
+        # Keep the last observed regular-session bar for missing daily dates.
+        for t, value in close.items():
+            if math.isfinite(value) and value > 0:
+                recent[t.date()] = float(value)
+        close = close[close.index.date == last.date()]
     series = [float(v) for v in close.tolist()]
     if not series or not all(math.isfinite(v) and v > 0 for v in series):
         raise ValueError("invalid prices")
@@ -96,19 +92,19 @@ def fetch_series(symbol, mode):
         hi = float(session["High"].max().max())
         if 0 < lo <= min(series) <= max(series) <= hi and math.isfinite(hi):
             bounds = (lo, hi)
-    return series, stamp, bounds, last, prior
+    return series, stamp, bounds, last, recent
 
 
 def build_quote(label, symbol, market, currency):
     row = dict(label=label, symbol=symbol, market=market, currency=currency,
                abs_pct=-1, series=[], stamp="", px_str="N/A")
     try:
-        series, stamp, bounds, bar_time, prior = fetch_series(symbol, MODE)
+        series, stamp, bounds, bar_time, recent = fetch_series(symbol, MODE)
     except Exception as exc:
         print(f"::warning::No data for {symbol} ({type(exc).__name__})")
         return row
     print(f"{symbol} bar={stamp} retrieved={datetime.now(sgt).isoformat(timespec='seconds')}")
-    row.update(bounds=bounds, bar_time=bar_time, prior=prior)
+    row.update(bounds=bounds, bar_time=bar_time, recent=recent)
     last = series[-1]
     row.update(series=series, stamp=stamp,
                px_str=f"{last:.2f}" if last < 100 else f"{last:.1f}")
@@ -158,34 +154,62 @@ def draw_range(draw, q, y, font):
         draw.text((x,y+50), f"{value:.2f}", anchor=anchor, font=font, fill=45)
 
 
+def window_start(day):
+    month = (day.month + 5) % 12 + 1
+    year = day.year - int(day.month <= 6)
+    return day.replace(year=year, month=month, day=min(day.day, monthrange(year, month)[1]))
+
+
+def daily_history(q):
+    end = q["bar_time"].date()
+    start = window_start(end)
+    if MODE != "intraday_5m":
+        return list(enumerate(q["series"]))
+    # Fetch extra history so the boundary is six calendar months from the
+    # last quote even over weekends. Use ordinary closes, not dividend returns.
+    df = yf.download(q["symbol"], period="1y", interval="1d", progress=False,
+                     auto_adjust=False, prepost=False, timeout=10)
+    if df is None or df.empty:
+        raise ValueError("empty daily history")
+    close = df["Close"]
+    if hasattr(close, "columns"):
+        close = close.iloc[:, 0]
+    prices = {t.date(): float(v) for t, v in close.dropna().items()
+              if start <= t.date() < end and math.isfinite(v) and v > 0}
+    if not prices or min(prices) > start + timedelta(days=14):
+        raise ValueError("incomplete daily history")
+    for day, value in q["recent"].items():
+        if start <= day < end and day not in prices:
+            prices[day] = value
+            print(f"{q['symbol']} {day} using last available 5m bar")
+    # The rightmost dot must agree with the displayed quote.
+    prices[end] = q["series"][-1]
+    return sorted(prices.items())
+
+
 def draw_chart(draw, q, y):
-    prior = q.get("prior", [])
-    series = prior + q["series"]
-    lo, hi = q["bounds"] or (min(series), max(series))
-    lo, hi = min(lo, min(series)), max(hi, max(series))
+    history = q.get("history")
+    if not history or len(history) < 2:
+        draw.text((585, y+27), "History unavailable", font=load_font(20, True), fill=65)
+        return
+    dates, values = zip(*history)
+    ref = q.get("ref_val", q["series"][0])
+    lo, hi = min(min(values), ref), max(max(values), ref)
 
     def height(value):
         return y+81-round(64*((value-lo)/(hi-lo) if hi > lo else .5))
 
-    points = [(588+round(421*i/(len(series)-1)), height(v)) for i,v in enumerate(series)]
-    previous, current = points[:len(prior)], points[len(prior):]
-    # Separate paths avoid implying that the overnight gap was traded.
-    for path, shade in [(previous, 248), (current, 242)]:
-        if len(path) > 1:
-            draw.polygon([(path[0][0], y+87), *path, (path[-1][0], y+87)], fill=shade)
-    ref = height(q["series"][0] if prior else q["ref_val"])
+    points = [(588+round(421*i/(len(values)-1)), height(v)) for i,v in enumerate(values)]
+    draw.polygon([(588,y+87), *points, (1009,y+87)], fill=242)
+    for i in range(1, len(dates)):
+        if MODE == "intraday_5m" and dates[i].month != dates[i-1].month:
+            x = points[i][0]
+            draw.line((x,y+12,x,y+87), fill=213, width=1)
+    z = height(ref)
     for x in range(588, 1009, 12):
-        draw.line((x,ref,x+5,ref), fill=165, width=2)
-    if previous:
-        cut = (previous[-1][0] + current[0][0]) // 2
-        for z in range(y+10, y+85, 7):
-            draw.line((cut,z,cut,z+3), fill=95, width=1)
-    for path, colour, width in [(previous, 109, 2), (current, 0, 3)]:
-        if len(path) > 1:
-            draw.line(path, fill=colour, width=width, joint="curve")
-        elif path:
-            draw.point(path[0], fill=colour)
-    x, z = current[-1]
+        draw.line((x,z,x+5,z), fill=165, width=2)
+    draw.line(points, fill=0, width=3, joint="curve")
+    x, z = points[-1]
     draw.ellipse((x-5,z-5,x+5,z+5), fill=0)
 
 
@@ -215,7 +239,7 @@ def draw_row(draw, y, row_h, q, fonts):
     px_w = px_bbox[2] - px_bbox[0]
     draw.text((right_edge - px_w, y + 12), q["px_str"], font=f_px, fill=0)
 
-    if len(q["series"]) == 1 and q.get("prior"):
+    if len(q["series"]) == 1 and q.get("history"):
         draw_range(draw, q, y, f_mkt)
         draw_chart(draw, q, y)
         draw.line([(48, y+row_h-2), (WIDTH-48, y+row_h-2)], fill=205, width=1)
@@ -244,6 +268,12 @@ def draw_row(draw, y, row_h, q, fonts):
 
 def main():
     quotes = [build_quote(*item) for item in HOLDINGS + WATCHLIST]
+    for q in quotes:
+        if q["series"]:
+            try:
+                q["history"] = daily_history(q)
+            except Exception as exc:
+                print(f"::warning::No history for {q['symbol']} ({type(exc).__name__})")
     now = datetime.now(sgt)
     states = {}
     for market in {q["market"] for q in quotes}:
@@ -252,15 +282,6 @@ def main():
         except Exception as exc:
             print(f"::warning::Calendar unavailable for {market} ({type(exc).__name__})")
             states[market] = None
-
-    # Completed sessions should never retain a fragment of a longer prior day.
-    for q in quotes:
-        if q.get("prior") and states[q["market"]] is False:
-            local = now.astimezone(sgt)
-            lunch = q["market"] == "SGX" and local.hour == 12 and market_open(
-                "SGX", local.replace(hour=13, minute=0))
-            if not lunch:
-                q["prior"] = []
 
     img = Image.new("L", (WIDTH, HEIGHT), 255)
     draw = ImageDraw.Draw(img)
@@ -304,19 +325,22 @@ def main():
         y += 10
 
     # Footer
-    mode_lbl = "5M SESSION" if MODE == "intraday_5m" else "90D DAILY"
-    foot_y = HEIGHT - 118
-    draw.line([(48, foot_y), (WIDTH - 48, foot_y)], fill=0, width=2)
+    draw.line([(48,1330), (1024,1330)], fill=0, width=2)
     missing = sum(not q["series"] for q in quotes)
-    status = "NO QUOTES AVAILABLE" if missing == len(quotes) else f"{missing} unavailable"
-    draw.text((48, foot_y + 18), f"{mode_lbl}   ·   {status}", font=f_sec, fill=0)
-    available = [q for q in quotes if q["stamp"]]
+    title = "DAILY   /   6 MONTHS" if MODE == "intraday_5m" else "90D DAILY"
+    if missing:
+        title += f"   ·   {missing} unavailable"
+    draw.text((48,1348), title, font=f_sec, fill=0)
+    available = [q["bar_time"].date() for q in quotes if q.get("history")]
     if available and MODE == "intraday_5m":
-        latest = max(available, key=lambda q: q["bar_time"])
-        draw.text((1024,1348), f"Latest {latest['market']} bar   {latest['stamp']}",
-                  font=f_chg, fill=40, anchor="ra")
-    caption = "Changes from the first 5 min close in each session. Data may be delayed." if MODE == "intraday_5m" else "Daily data. Change from prior close."
-    draw.text((48, foot_y + 51), caption, font=f_foot, fill=65)
+        end = max(available)
+        start = window_start(end)
+        fmt = "%d %b" if start.year == end.year else "%d %b %Y"
+        period = f"{start.strftime(fmt)} – {end:%d %b %Y}"
+        draw.text((1024,1348), period, anchor="ra", font=f_chg, fill=40)
+    caption = ("Range and % reflect the latest session. Change from its first 5 min close."
+               if MODE == "intraday_5m" else "Daily data. Change from prior close.")
+    draw.text((48,1381), caption, font=f_foot, fill=60)
 
     img.save("dashboard.png", optimize=True)
     print("Saved dashboard.png")
